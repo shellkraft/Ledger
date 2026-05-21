@@ -1,0 +1,854 @@
+# =============================================================================
+# ledger.cna
+# @shellkraft
+# This aggressor script tracks operational changes made during an engagement.
+# =============================================================================
+
+
+global('%ledger_journal');
+global('$ledger_entry_counter');
+
+%ledger_journal       = %();
+$ledger_entry_counter = 0;
+
+# =============================================================================
+# Default scores and comments
+# =============================================================================
+
+sub get_default_score {
+    local('$func');
+    $func = uc($1);
+    if ($func eq "RPC")            { return 4; }
+    if ($func eq "WINRM")          { return 4; }
+    if ($func eq "RDP")            { return 5; }
+    if ($func eq "SMB")            { return 4; }
+    if ($func eq "FIREWALL")       { return 3; }
+    if ($func eq "DEFENDER")       { return 6; }
+    if ($func eq "SERVICE")        { return 3; }
+    if ($func eq "REGISTRY")       { return 2; }
+    if ($func eq "GROUP")          { return 6; }
+    if ($func eq "SCHEDULED_TASK") { return 5; }
+    if ($func eq "ACL")            { return 8; }
+    if ($func eq "SPN")            { return 8; }
+    if ($func eq "DCOM")           { return 4; }
+    if ($func eq "USER")           { return 7; }
+    if ($func eq "TRUST")          { return 9; }
+    if ($func eq "DOMAIN_ADMIN")   { return 9; }
+    return 3;
+}
+
+sub get_default_comment {
+    local('$func');
+    $func = uc($1);
+    if ($func eq "RPC")            { return "Changes in RPC made"; }
+    if ($func eq "WINRM")          { return "WinRM enabled"; }
+    if ($func eq "RDP")            { return "RDP enabled"; }
+    if ($func eq "SMB")            { return "SMB signing changed"; }
+    if ($func eq "FIREWALL")       { return "Firewall rule modified"; }
+    if ($func eq "DEFENDER")       { return "Defender configuration changed"; }
+    if ($func eq "SERVICE")        { return "Service configuration changed"; }
+    if ($func eq "REGISTRY")       { return "Registry modified"; }
+    if ($func eq "GROUP")          { return "Group membership modified"; }
+    if ($func eq "SCHEDULED_TASK") { return "Scheduled task created"; }
+    if ($func eq "ACL")            { return "ACL modified"; }
+    if ($func eq "SPN")            { return "SPN modified"; }
+    if ($func eq "DCOM")           { return "DCOM enabled"; }
+    if ($func eq "USER")           { return "User account modified"; }
+    if ($func eq "TRUST")          { return "Trust relationship modified"; }
+    if ($func eq "DOMAIN_ADMIN")   { return "Domain admin group modified"; }
+    return "Change made to " . $func;
+}
+
+# Per-entry risk label
+sub score_label {
+    local('$s');
+    $s = int($1);
+    if ($s >= 8)  { return "HIGH";     }
+    if ($s >= 5)  { return "MEDIUM";   }
+    return           "LOW";
+}
+
+# Aggregate risk label (multi-entry totals)
+sub agg_score_label {
+    local('$s');
+    $s = int($1);
+    if ($s >= 15) { return "CRITICAL"; }
+    if ($s >= 10) { return "HIGH";     }
+    if ($s >= 5)  { return "MEDIUM";   }
+    return           "LOW";
+}
+
+# =============================================================================
+# Output helpers
+# =============================================================================
+
+sub lout {
+    local('$bid $text');
+    $bid  = $1;
+    $text = $2;
+    if ($bid ne "" && $bid !is $null) {
+        blog($bid, $text);
+    } else {
+        println($text);
+    }
+}
+
+sub lerr {
+    local('$bid $text');
+    $bid  = $1;
+    $text = $2;
+    if ($bid ne "" && $bid !is $null) {
+        berror($bid, $text);
+    } else {
+        show_message($text);
+    }
+}
+
+sub sep  { return "-----------------------------------------------------------"; }
+
+# =============================================================================
+# ID generator
+# =============================================================================
+
+sub generate_id {
+    $ledger_entry_counter += 1;
+    return right("000000" . $ledger_entry_counter, 6);
+}
+
+# =============================================================================
+# Core: log a change
+# =============================================================================
+
+sub ledger_log_change {
+    local('$bid $functionality $command $comment $score $operator $computer $target_user $process $pid $entry_id $beacon_proc');
+
+    $bid           = $1;
+    $functionality = uc($2);
+    $command       = $3;
+    $comment       = $4;
+    $score         = int($5);
+
+    $operator    = mynick();
+    $computer    = beacon_info($bid, "computer");
+    $target_user = beacon_info($bid, "user");
+    $process     = beacon_info($bid, "process");
+    $pid         = beacon_info($bid, "pid");
+    $beacon_proc = $process . " (PID " . $pid . ")";
+
+    if ($comment eq "" || $comment is $null) {
+        $comment = get_default_comment($functionality);
+    }
+    if ($score <= 0) {
+        $score = get_default_score($functionality);
+    }
+
+    $entry_id = generate_id();
+
+    %ledger_journal[$entry_id] = %(
+        id             => $entry_id,
+        timestamp      => formatDate("yyyy-MM-dd HH:mm:ss"),
+        operator       => $operator,
+        beacon_id      => $bid,
+        computer       => $computer,
+        beacon_user    => $target_user,
+        beacon_process => $beacon_proc,
+        functionality  => $functionality,
+        command        => $command,
+        comment        => $comment,
+        score          => $score,
+        cleaned        => "false"
+    );
+
+    lout($bid, "" . sep());
+    lout($bid, "ID       : " . $entry_id . "  |  " . $functionality . "  |  Risk: " . score_label($score) . "  |  Score: +" . $score);
+    lout($bid, "Host     : " . $computer . "  |  User: " . $target_user . "  |  Op: " . $operator);
+    lout($bid, "Command  : " . $command);
+    lout($bid, "Comment  : " . $comment);
+    lout($bid, "" . sep());
+
+    elog("[Ledger] DIRTY | Op: " . $operator . " | Host: " . $computer . " (" . $target_user . ") | " . $functionality . " | Score: +" . $score . " | ID: " . $entry_id . " | " . $command);
+}
+
+# =============================================================================
+# dirty show [filter]
+# =============================================================================
+
+sub ledger_show {
+    local('$bid $filter @entries %entry $shown $cleaned_str $score_str $line $risk');
+    $bid    = $1;
+    $filter = $2;
+
+    @entries = values(%ledger_journal);
+
+    if (size(@entries) == 0) {
+        lout($bid, "Journal is empty.");
+        return;
+    }
+
+    @entries = sort({
+        return $1['timestamp'] le $2['timestamp'] ? -1 : 1;
+    }, @entries);
+
+    lout($bid, "");
+    lout($bid, "Change Journal");
+    lout($bid, "" . sep());
+
+    $shown = 0;
+
+    foreach %entry (@entries) {
+        if ($filter ne "" && $filter !is $null) {
+            if (indexOf(lc(%entry['command']),       lc($filter)) is $null &&
+                indexOf(lc(%entry['comment']),       lc($filter)) is $null &&
+                indexOf(lc(%entry['functionality']), lc($filter)) is $null &&
+                indexOf(lc(%entry['computer']),      lc($filter)) is $null &&
+                indexOf(lc(%entry['beacon_user']),   lc($filter)) is $null) {
+                continue;
+            }
+        }
+
+        $cleaned_str = iff(%entry['cleaned'] eq "true", "CLEAN", "PENDING");
+        $risk        = score_label(int(%entry['score']));
+
+        lout($bid, "[" . %entry['id'] . "] " . %entry['timestamp'] . "  " . %entry['operator'] . "  |  " . %entry['functionality'] . "  |  " . $risk . " +" . %entry['score'] . "  |  " . $cleaned_str);
+        lout($bid, "         Host: " . %entry['computer'] . "  |  User: " . %entry['beacon_user']);
+        lout($bid, "         Cmd : " . %entry['command']);
+        lout($bid, "         Note: " . %entry['comment']);
+
+        $shown += 1;
+        if ($shown < size(@entries)) {
+            lout($bid, "");
+        }
+    }
+
+    lout($bid, "" . sep());
+    lout($bid, "Shown " . $shown . " of " . size(@entries) . " entries");
+    lout($bid, "");
+}
+
+# =============================================================================
+# dirty score
+# =============================================================================
+
+sub ledger_score {
+    local('$bid %host_scores %host_pending @all_hosts $host $score $label $bar $bar_len $i @entries %entry');
+    $bid = $1;
+
+    %host_scores  = %();
+    %host_pending = %();
+
+    @entries = values(%ledger_journal);
+
+    if (size(@entries) == 0) {
+        lout($bid, "Journal is empty.");
+        return;
+    }
+
+    foreach %entry (@entries) {
+        if (%entry['cleaned'] eq "true") { continue; }
+
+        $host = %entry['computer'] . "  (" . %entry['beacon_user'] . ")";
+
+        if (%host_scores[$host] eq "")  { %host_scores[$host]  = 0; }
+        if (%host_pending[$host] eq "") { %host_pending[$host] = 0; }
+
+        %host_scores[$host]  = int(%host_scores[$host])  + int(%entry['score']);
+        %host_pending[$host] = int(%host_pending[$host]) + 1;
+    }
+
+    if (size(keys(%host_scores)) == 0) {
+        lout($bid, "All changes have been marked clean.");
+        return;
+    }
+
+    @all_hosts = sort({
+        return int(%host_scores[$2]) - int(%host_scores[$1]);
+    }, keys(%host_scores));
+
+    lout($bid, "");
+    lout($bid, "Dirty Host Score Summary");
+    lout($bid, "" . sep());
+
+    foreach $host (@all_hosts) {
+        $score   = int(%host_scores[$host]);
+        $label   = agg_score_label($score);
+
+        $bar     = "";
+        $bar_len = int($score / 2);
+        if ($bar_len > 20) { $bar_len = 20; }
+        for ($i = 0; $i < $bar_len; $i++) { $bar .= "#"; }
+
+        lout($bid, "[" . $label . "]  " . $host);
+        lout($bid, "              Score: " . $score . "  |  Pending: " . %host_pending[$host] . "  |  [" . $bar . "]");
+        lout($bid, "");
+    }
+
+    lout($bid, "" . sep());
+    lout($bid, "");
+}
+
+# =============================================================================
+# dirty clean <id>
+# dirty clean all
+# dirty clean host <hostname>
+# =============================================================================
+
+sub ledger_clean {
+    local('$id $bid');
+    $id  = $1;
+    $bid = $2;
+
+    if (%ledger_journal[$id] is $null || size(keys(%ledger_journal[$id])) == 0) {
+        lerr($bid, "No entry found with ID: " . $id);
+        return;
+    }
+
+    %ledger_journal[$id]['cleaned'] = "true";
+
+    lout($bid, "Entry " . $id . " marked CLEAN -- " . %ledger_journal[$id]['functionality'] . " | " . %ledger_journal[$id]['command']);
+    elog("[Ledger] CLEAN | Op: " . mynick() . " | Host: " . %ledger_journal[$id]['computer'] . " | " . %ledger_journal[$id]['functionality'] . " | ID: " . $id . " | " . %ledger_journal[$id]['command']);
+}
+
+sub ledger_clean_all {
+    local('$bid @entries %entry $count');
+    $bid   = $1;
+    $count = 0;
+
+    foreach %entry (values(%ledger_journal)) {
+        if (%entry['cleaned'] ne "true") {
+            %ledger_journal[%entry['id']]['cleaned'] = "true";
+            $count += 1;
+        }
+    }
+
+    if ($count == 0) {
+        lout($bid, "Nothing to clean — journal is already fully clean.");
+    } else {
+        lout($bid, "Marked " . $count . " entr" . iff($count == 1, "y", "ies") . " as CLEAN.");
+        elog("[Ledger] CLEAN ALL | Op: " . mynick() . " | " . $count . " entries marked clean.");
+    }
+}
+
+sub ledger_clean_host {
+    local('$bid $hostname @entries %entry $count');
+    $bid      = $1;
+    $hostname = $2;
+    $count    = 0;
+
+    if ($hostname eq "" || $hostname is $null) {
+        lerr($bid, "Usage: dirty clean host <hostname>");
+        return;
+    }
+
+    foreach %entry (values(%ledger_journal)) {
+        if (indexOf(lc(%entry['computer']), lc($hostname)) !is $null && %entry['cleaned'] ne "true") {
+            %ledger_journal[%entry['id']]['cleaned'] = "true";
+            $count += 1;
+        }
+    }
+
+    if ($count == 0) {
+        lout($bid, "No pending entries found matching host: " . $hostname);
+    } else {
+        lout($bid, "Marked " . $count . " entr" . iff($count == 1, "y", "ies") . " as CLEAN for host: " . $hostname);
+        elog("[Ledger] CLEAN HOST | Op: " . mynick() . " | Host filter: " . $hostname . " | " . $count . " entries marked clean.");
+    }
+}
+
+# =============================================================================
+# Build host score summary block (shared by both export formats)
+# =============================================================================
+
+sub build_host_summary {
+    local('@entries %entry %host_scores %host_pending %host_highest @all_hosts $host $score $label $bar $bar_len $i $out $risk $func_score');
+
+    @entries = values(%ledger_journal);
+
+    %host_scores  = %();
+    %host_pending = %();
+    %host_highest = %();
+
+    foreach %entry (@entries) {
+        $host = %entry['computer'] . " (" . %entry['beacon_user'] . ")";
+
+        if (%host_scores[$host] eq "")  { %host_scores[$host]  = 0; }
+        if (%host_pending[$host] eq "") { %host_pending[$host] = 0; }
+        if (%host_highest[$host] eq "") { %host_highest[$host] = 0; }
+
+        # total score across all entries (including cleaned) for full picture
+        %host_scores[$host] = int(%host_scores[$host]) + int(%entry['score']);
+
+        if (%entry['cleaned'] ne "true") {
+            %host_pending[$host] = int(%host_pending[$host]) + 1;
+        }
+
+        $func_score = int(%entry['score']);
+        if ($func_score > int(%host_highest[$host])) {
+            %host_highest[$host] = $func_score;
+        }
+    }
+
+    @all_hosts = sort({
+        return int(%host_scores[$2]) - int(%host_scores[$1]);
+    }, keys(%host_scores));
+
+    $out  = "HOST SCORE SUMMARY\n";
+    $out .= "=" x 80 . "\n";
+    $out .= left("Host", 40) . "  " . left("Risk", 9) . "  " . left("Score", 7) . "  " . left("Pending", 8) . "  Bar\n";
+    $out .= "-" x 80 . "\n";
+
+    foreach $host (@all_hosts) {
+        $score   = int(%host_scores[$host]);
+        $label   = agg_score_label($score);
+
+        $bar     = "";
+        $bar_len = int($score / 2);
+        if ($bar_len > 20) { $bar_len = 20; }
+        for ($i = 0; $i < $bar_len; $i++) { $bar .= "#"; }
+
+        $out .= left($host, 40) . "  " . left($label, 9) . "  " . left("+" . $score, 7) . "  " . left(%host_pending[$host] . " pend", 8) . "  [" . $bar . "]\n";
+    }
+
+    $out .= "=" x 80 . "\n\n";
+    return $out;
+}
+
+# =============================================================================
+# dirty export [json|text] [filter]
+# =============================================================================
+
+sub ledger_export {
+    local('$format $filter $bid @entries %entry $out $path $ts $handle @blocks $block');
+    $format = $1;
+    $filter = $2;
+    $bid    = $3;
+
+    @entries = values(%ledger_journal);
+
+    if (size(@entries) == 0) {
+        lerr($bid, "Nothing to export.");
+        return;
+    }
+
+    @entries = sort({
+        return $1['timestamp'] le $2['timestamp'] ? -1 : 1;
+    }, @entries);
+
+    $ts = formatDate("yyyyMMdd_HHmmss");
+
+    if ($format eq "json") {
+        $path   = script_resource("ledger_export_" . $ts . ".json");
+        @blocks = @();
+
+        # Build host summary as a leading JSON object
+        local('%host_scores %host_pending %hs_entry @hs_all $hs_host $hs_score $hs_label @summary_blocks $sb');
+        %host_scores  = %();
+        %host_pending = %();
+
+        foreach %hs_entry (@entries) {
+            $hs_host = %hs_entry['computer'] . " (" . %hs_entry['beacon_user'] . ")";
+            if (%host_scores[$hs_host] eq "")  { %host_scores[$hs_host]  = 0; }
+            if (%host_pending[$hs_host] eq "") { %host_pending[$hs_host] = 0; }
+            %host_scores[$hs_host] = int(%host_scores[$hs_host]) + int(%hs_entry['score']);
+            if (%hs_entry['cleaned'] ne "true") {
+                %host_pending[$hs_host] = int(%host_pending[$hs_host]) + 1;
+            }
+        }
+
+        @hs_all = sort({
+            return int(%host_scores[$2]) - int(%host_scores[$1]);
+        }, keys(%host_scores));
+
+        @summary_blocks = @();
+        foreach $hs_host (@hs_all) {
+            $hs_score = int(%host_scores[$hs_host]);
+            $hs_label = agg_score_label($hs_score);
+            $sb  = "    {\n";
+            $sb .= "      \"host\":    \"" . $hs_host    . "\",\n";
+            $sb .= "      \"risk\":    \"" . $hs_label   . "\",\n";
+            $sb .= "      \"score\":   "   . $hs_score   . ",\n";
+            $sb .= "      \"pending\": "   . %host_pending[$hs_host] . "\n";
+            $sb .= "    }";
+            add(@summary_blocks, $sb);
+        }
+
+        # Build entry blocks
+        foreach %entry (@entries) {
+            if ($filter ne "" && $filter !is $null) {
+                if (indexOf(lc(%entry['command']), lc($filter)) is $null &&
+                    indexOf(lc(%entry['comment']),  lc($filter)) is $null) {
+                    continue;
+                }
+            }
+            $block  = "  {\n";
+            $block .= "    \"id\":             \"" . %entry['id']             . "\",\n";
+            $block .= "    \"timestamp\":      \"" . %entry['timestamp']      . "\",\n";
+            $block .= "    \"operator\":       \"" . %entry['operator']       . "\",\n";
+            $block .= "    \"beacon_id\":      \"" . %entry['beacon_id']      . "\",\n";
+            $block .= "    \"computer\":       \"" . %entry['computer']       . "\",\n";
+            $block .= "    \"beacon_user\":    \"" . %entry['beacon_user']    . "\",\n";
+            $block .= "    \"beacon_process\": \"" . %entry['beacon_process'] . "\",\n";
+            $block .= "    \"functionality\":  \"" . %entry['functionality']  . "\",\n";
+            $block .= "    \"command\":        \"" . %entry['command']        . "\",\n";
+            $block .= "    \"comment\":        \"" . %entry['comment']        . "\",\n";
+            $block .= "    \"score\":          "   . %entry['score']          . ",\n";
+            $block .= "    \"risk\":           \"" . score_label(int(%entry['score'])) . "\",\n";
+            $block .= "    \"cleaned\":        "   . %entry['cleaned']        . "\n";
+            $block .= "  }";
+            add(@blocks, $block);
+        }
+
+        $out  = "{\n";
+        $out .= "  \"exported\":    \"" . formatDate("yyyy-MM-dd HH:mm:ss") . "\",\n";
+        $out .= "  \"host_summary\": [\n" . join(",\n", @summary_blocks) . "\n  ],\n";
+        $out .= "  \"entries\": [\n" . join(",\n", @blocks) . "\n  ]\n";
+        $out .= "}\n";
+
+    } else {
+        $path = script_resource("ledger_export_" . $ts . ".txt");
+        $out  = "LEDGER EXPORT -- " . formatDate("yyyy-MM-dd HH:mm:ss") . "\n\n";
+
+        # Host score summary block at the top
+        $out .= build_host_summary();
+
+        $out .= "CHANGE LOG\n";
+        $out .= "=" x 80 . "\n";
+
+        foreach %entry (@entries) {
+            if ($filter ne "" && $filter !is $null) {
+                if (indexOf(lc(%entry['command']), lc($filter)) is $null &&
+                    indexOf(lc(%entry['comment']),  lc($filter)) is $null) {
+                    continue;
+                }
+            }
+            $out .= "\n[" . %entry['id'] . "] " . %entry['timestamp'] .
+                    " | " . %entry['operator'] .
+                    " | " . %entry['functionality'] .
+                    " | " . score_label(int(%entry['score'])) . " +" . %entry['score'] .
+                    iff(%entry['cleaned'] eq "true", " | CLEANED", " | PENDING") . "\n";
+            $out .= "  Host          : " . %entry['computer']       . "\n";
+            $out .= "  User          : " . %entry['beacon_user']    . "\n";
+            $out .= "  Process       : " . %entry['beacon_process'] . "\n";
+            $out .= "  Command       : " . %entry['command']        . "\n";
+            $out .= "  Comment       : " . %entry['comment']        . "\n";
+        }
+        $out .= "\n" . "=" x 80 . "\n";
+    }
+
+    $handle = openf(">" . $path);
+    writeb($handle, $out);
+    closef($handle);
+
+    lout($bid, "Exported " . size(@entries) . " entries to: " . $path);
+}
+
+# =============================================================================
+# dirty exec <FUNC> <command> [comment] [score]
+# Executes the command via bshell AND logs it in one step.
+# =============================================================================
+
+sub ledger_exec {
+    local('$bid $functionality $command $comment $score');
+    $bid           = $1;
+    $functionality = $2;
+    $command       = $3;
+    $comment       = $4;
+    $score         = int($5);
+
+    if ($functionality eq "" || $functionality is $null) {
+        lerr($bid, "Usage: dirty exec <FUNC> <command> [comment] [score]");
+        return;
+    }
+    if ($command eq "" || $command is $null) {
+        lerr($bid, "Usage: dirty exec <FUNC> <command> [comment] [score]");
+        return;
+    }
+
+    # Log first so the entry exists before the output arrives
+    ledger_log_change($bid, $functionality, $command, $comment, $score);
+
+    # brun executes directly without spawning cmd.exe — equivalent to
+    # typing 'run <command>' in the beacon console. Output returns normally.
+    binput($bid, "run " . $command);
+    brun($bid, $command);
+}
+
+# =============================================================================
+# Help text
+# =============================================================================
+
+sub ledger_help {
+    local('$bid');
+    $bid = $1;
+    lout($bid, "");
+    lout($bid, "Operational Change Tracker");
+    lout($bid, "" . sep());
+    lout($bid, "COMMANDS");
+    lout($bid, "  dirty <FUNC> <command> [comment] [score]        Log a change (no execution)");
+    lout($bid, "  dirty exec <FUNC> <command> [comment] [score]   Execute AND log in one step");
+    lout($bid, "  dirty show [filter]                              Show journal");
+    lout($bid, "  dirty score                                      Score summary by host");
+    lout($bid, "  dirty clean <id>                                 Mark one entry as cleaned");
+    lout($bid, "  dirty clean all                                  Mark ALL entries as cleaned");
+    lout($bid, "  dirty clean host <hostname>                      Mark all entries for a host");
+    lout($bid, "  dirty export json [filter]                       Export as JSON");
+    lout($bid, "  dirty export text [filter]                       Export as plain text");
+    lout($bid, "  dirty help                                       This help");
+    lout($bid, "" . sep());
+    lout($bid, "CATEGORIES  (default scores)");
+    lout($bid, "  RPC(4)  WINRM(4)  RDP(5)  SMB(4)  FIREWALL(3)  DEFENDER(6)");
+    lout($bid, "  SERVICE(3)  REGISTRY(2)  GROUP(6)  SCHEDULED_TASK(5)");
+    lout($bid, "  ACL(8)  SPN(8)  DCOM(4)  USER(7)  TRUST(9)  DOMAIN_ADMIN(9)");
+    lout($bid, "" . sep());
+    lout($bid, "RISK THRESHOLDS");
+    lout($bid, "  Per entry  :  LOW <5    MEDIUM 5-7   HIGH 8+");
+    lout($bid, "  Aggregate  :  LOW <5    MEDIUM 5-9   HIGH 10-14   CRITICAL 15+");
+    lout($bid, "" . sep());
+    lout($bid, "EXAMPLES");
+    lout($bid, "  dirty RPC \"sql-enablerpc lon-db-1 lon-db-2\"                 (log only)");
+    lout($bid, "  dirty exec RPC \"sql-enablerpc lon-db-1 lon-db-2\"            (run + log)");
+    lout($bid, "  dirty exec DEFENDER \"add-exclusion C:\\windows\\temp\" \"Staging\" 8");
+    lout($bid, "  dirty exec USER \"net user backdoor P@ss /add\"");
+    lout($bid, "  dirty show DEFENDER");
+    lout($bid, "  dirty clean 000002");
+    lout($bid, "  dirty clean all");
+    lout($bid, "  dirty clean host DESKTOP-ABC123");
+    lout($bid, "" . sep());
+    lout($bid, "");
+}
+
+# =============================================================================
+# Beacon dead detection — uncleaned entries
+# =============================================================================
+
+global('%ledger_beacon_sleeps');
+global('%ledger_beacon_warned');
+%ledger_beacon_sleeps = %();
+%ledger_beacon_warned = %();
+
+sub ledger_set_initial_sleep {
+    local('$bid $profile $s $j');
+    $bid     = $1;
+    $profile = data_query("metadata")["c2profile"];
+    $s       = [$profile getString: ".sleeptime"];
+    $j       = [$profile getString: ".jitter"];
+    %ledger_beacon_sleeps[$bid] = @($s, $j);
+}
+
+sub ledger_track_sleep {
+    %ledger_beacon_sleeps[$1] = @($2, $3);
+}
+
+on beacon_input {
+    local('@res @cmd $bid $pbid $sz');
+    @res  = @_;
+    $bid  = @res[0];
+    $pbid = beacon_info($bid, "pbid");
+    @cmd  = split(" ", @res[2]);
+    $sz   = size(@cmd);
+
+    if (@cmd[0] eq "sleep") {
+        if ($sz == 2) {
+            local('$target');
+            $target = $pbid ? $pbid : $bid;
+            ledger_track_sleep($target, int(@cmd[1]) * 1000, 0);
+        } else if ($sz == 3) {
+            local('$target');
+            $target = $pbid ? $pbid : $bid;
+            ledger_track_sleep($target, int(@cmd[1]) * 1000, @cmd[2]);
+        }
+    }
+}
+
+on beacon_initial {
+    local('$bid');
+    $bid = beacon_info($1, "id");
+    if (!beacon_info($1, "pbid")) {
+        ledger_set_initial_sleep($bid);
+    }
+    remove(%ledger_beacon_warned, $bid);
+}
+
+on beacon_checkin {
+    remove(%ledger_beacon_warned, $1);
+}
+
+on heartbeat_1m {
+    local('@all $beacon $bid $pbid $sleepms $jitter $caution $dead $count');
+
+    @all = beacons();
+
+    foreach $beacon (@all) {
+        $bid  = $beacon['id'];
+        $pbid = $beacon['pbid'];
+
+        if (!$pbid && %ledger_beacon_sleeps[$bid] is $null) {
+            ledger_set_initial_sleep($bid);
+        }
+
+        if ($pbid) { continue; }
+        if ($beacon['alive'] eq 'false') { continue; }
+
+        $sleepms = int(%ledger_beacon_sleeps[$bid][0]);
+        $jitter  = int(%ledger_beacon_sleeps[$bid][1]);
+
+        $caution = ($sleepms / 1000) + ($sleepms / 1000) * 0.01 * $jitter;
+        $dead    = $caution * 2;
+
+        if (int($beacon['last']) <= $dead) { continue; }
+        if (%ledger_beacon_warned[$bid]) { continue; }
+
+        $count = 0;
+        foreach %entry (values(%ledger_journal)) {
+            if (%entry['beacon_id'] eq $bid && %entry['cleaned'] ne "true") {
+                $count += 1;
+            }
+        }
+
+        if ($count > 0) {
+            elog("\c4[Ledger] WARNING -- Beacon " . $bid .
+                 " (" . $beacon['computer'] . " / " . $beacon['user'] . ")" .
+                 " appears DEAD with " . $count . " uncleaned change(s). Run: dirty show");
+        }
+
+        %ledger_beacon_warned[$bid] = 1;
+    }
+}
+
+# =============================================================================
+# Cobalt Strike menu bar
+# =============================================================================
+
+menubar("Ledger", "ledger_menubar");
+
+popup ledger_menubar {
+    item "Export JSON" {
+        ledger_export("json", "", "");
+    }
+    item "Export Text" {
+        ledger_export("text", "", "");
+    }
+    separator();
+    item "Help" {
+        show_message(
+            "Ledger -- Operational Change Tracker\n\n" .
+            "dirty <FUNC> <command> [comment] [score]       -- log only\n" .
+            "dirty exec <FUNC> <command> [comment] [score]  -- run + log\n" .
+            "dirty show [filter]                            -- view journal\n" .
+            "dirty score                                    -- score summary\n" .
+            "dirty clean <id>                               -- mark one cleaned\n" .
+            "dirty clean all                                -- mark all cleaned\n" .
+            "dirty clean host <hostname>                    -- mark host cleaned\n" .
+            "dirty export [json|text] [filter]              -- export\n\n" .
+            "Categories:\n" .
+            "  RPC WINRM RDP SMB FIREWALL DEFENDER SERVICE\n" .
+            "  REGISTRY GROUP SCHEDULED_TASK ACL SPN\n" .
+            "  DCOM USER TRUST DOMAIN_ADMIN\n\n" .
+            "Risk (per entry):   LOW <5   MEDIUM 5-7   HIGH 8+\n" .
+            "Risk (aggregate):   LOW <5   MEDIUM 5-9   HIGH 10-14   CRITICAL 15+"
+        );
+    }
+}
+
+# =============================================================================
+# Alias
+# =============================================================================
+
+alias dirty {
+    local('$bid $sub $functionality $command $comment $score');
+    $bid = $1;
+    $sub = lc($2);
+
+    if ($2 is $null || $2 eq "") {
+        ledger_help($bid);
+        return;
+    }
+
+    if ($sub eq "show") {
+        ledger_show($bid, iff($3 is $null, "", $3));
+        return;
+    }
+    if ($sub eq "score") {
+        ledger_score($bid);
+        return;
+    }
+    if ($sub eq "clean") {
+        if ($3 is $null || $3 eq "") {
+            lerr($bid, "Usage: dirty clean <id>  |  dirty clean all  |  dirty clean host <hostname>");
+            return;
+        }
+        if (lc($3) eq "all") {
+            ledger_clean_all($bid);
+            return;
+        }
+        if (lc($3) eq "host") {
+            if ($4 is $null || $4 eq "") {
+                lerr($bid, "Usage: dirty clean host <hostname>");
+                return;
+            }
+            ledger_clean_host($bid, $4);
+            return;
+        }
+        ledger_clean($3, $bid);
+        return;
+    }
+    if ($sub eq "exec") {
+        if ($3 is $null || $3 eq "") {
+            lerr($bid, "Usage: dirty exec <FUNC> <command> [comment] [score]");
+            return;
+        }
+        if ($4 is $null || $4 eq "") {
+            lerr($bid, "Usage: dirty exec <FUNC> <command> [comment] [score]");
+            return;
+        }
+        ledger_exec(
+            $bid,
+            $3,
+            $4,
+            iff($5 is $null, "", $5),
+            iff($6 is $null, 0, int($6))
+        );
+        return;
+    }
+    if ($sub eq "export") {
+        ledger_export(
+            iff($3 is $null, "json", lc($3)),
+            iff($4 is $null, "", $4),
+            $bid
+        );
+        return;
+    }
+    if ($sub eq "help" || $sub eq "-h" || $sub eq "--help") {
+        ledger_help($bid);
+        return;
+    }
+
+    # Log a change only (no execution): dirty <FUNC> <command> [comment] [score]
+    if ($3 is $null || $3 eq "") {
+        lerr($bid, "Usage: dirty <FUNCTIONALITY> <command> [comment] [score]");
+        return;
+    }
+
+    $functionality = $2;
+    $command       = $3;
+    $comment       = iff($4 is $null, "", $4);
+    $score         = iff($5 is $null, 0, int($5));
+
+    ledger_log_change($bid, $functionality, $command, $comment, $score);
+}
+
+beacon_command_register(
+    "dirty",
+    "Track operational changes | dirty help for usage",
+    "Synopsis: dirty <FUNC> <command> [comment] [score]\n" .
+    "Synopsis: dirty exec <FUNC> <command> [comment] [score]\n" .
+    "Synopsis: dirty show [filter]\n" .
+    "Synopsis: dirty score\n" .
+    "Synopsis: dirty clean <id>\n" .
+    "Synopsis: dirty clean all\n" .
+    "Synopsis: dirty clean host <hostname>\n" .
+    "Synopsis: dirty export [json|text] [filter]\n" .
+    "Synopsis: dirty help"
+);
+
+println("Loaded. Type 'dirty help' in any Beacon console.");
+elog("[Ledger] Loaded.");
